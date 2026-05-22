@@ -2,6 +2,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: order-service
+  labels:
+    app: order-service
 spec:
   replicas: 1
   selector:
@@ -13,28 +15,31 @@ spec:
         app: order-service
     spec:
       containers:
-        - name: api
-          image: order-service:latest
+        - name: order-service
+          image: order-etl-api:latest
+          imagePullPolicy: Never
           ports:
             - containerPort: 8000
-          env:
-            - name: DB_PATH
-              value: "/data/orders.db"
+          envFrom:
+            - configMapRef:
+                name: order-service-config
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8000
-            initialDelaySeconds: 5
+            initialDelaySeconds: 20
             periodSeconds: 10
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8000
-            initialDelaySeconds: 15
+            initialDelaySeconds: 40
             periodSeconds: 20
+            failureThreshold: 3
           volumeMounts:
             - name: data-volume
-              mountPath: /data
+              mountPath: /app/data
       volumes:
         - name: data-volume
           emptyDir: {}

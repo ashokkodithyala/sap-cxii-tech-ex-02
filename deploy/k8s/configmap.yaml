@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-service-config
+data:
+  DB_PATH: /app/data/orders.db
+  RAW_DATA_DIR: /app/data/raw
+  PROCESSED_DATA_DIR: /app/data/processed
+  DEFAULT_CURRENCY: USD
+  EMBEDDING_MODEL: sentence-transformers/all-MiniLM-L6-v2
+  LLM_MODEL: llama3.2:latest
+  OLLAMA_HOST: http://host.docker.internal:11434

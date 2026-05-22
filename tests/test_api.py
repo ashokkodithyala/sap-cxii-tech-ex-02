@@ -4,7 +4,7 @@ Uses an in-memory SQLite database by overriding `settings.db_path` via
 monkeypatching so tests are isolated and do not touch the real data file.
 """
 import sqlite3
-import tempfile
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -48,9 +48,9 @@ def client(tmp_db) -> TestClient:
     cfg_module.settings.db_path = tmp_db
 
     # Semantic index needs sentence-transformers; mock it so tests are fast.
-    with patch("src.embeddings.SentenceTransformer") as MockST:
+    with patch("src.ai.embeddings.SentenceTransformer") as MockST:
         mock_model = MagicMock()
-        mock_model.encode.return_value = __import__("numpy").zeros((1, 384))
+        mock_model.encode.return_value = __import__("numpy").zeros((1, 384), dtype="float32")
         MockST.return_value = mock_model
 
         from src.app import app
@@ -122,15 +122,10 @@ def test_ask_missing_question_field(client: TestClient) -> None:
     assert r.status_code == 422  # Pydantic validation error (missing 'question')
 
 
-def test_ask_no_api_key_returns_503(client: TestClient) -> None:
-    from src import config as cfg_module
-    original_key = cfg_module.settings.anthropic_api_key
-    cfg_module.settings.anthropic_api_key = ""
-    try:
+def test_ask_no_ollama_returns_503(client: TestClient) -> None:
+    with patch.dict(sys.modules, {"ollama": None}):
         r = client.post("/orders/ask", json={"question": "total revenue?"})
         assert r.status_code == 503
-    finally:
-        cfg_module.settings.anthropic_api_key = original_key
 
 
 # ── /orders/semantic_search ────────────────────────────────────────────────────

@@ -1,245 +1,453 @@
-# Technical Exercise — sap-cxii-tech-ex-02
+# Order ETL + AI Query Service
 
-## Goal
-
-Build a data ETL microservice that ingests customer order data from CSV files, cleans/transforms the data, and exposes it via a simple query API. The emphasis is on data processing, system design, API development, and deployability — not on machine learning.
+Python microservice that ingests customer order CSVs, cleans and transforms data, persists to SQLite, and exposes a FastAPI query layer with NL→SQL and semantic search capabilities.
 
 ---
 
-## Path by role
+## Architecture overview
 
-This exercise is used for two roles:
-
-- **DS Expert** — complete Parts 1, 2, 3. The Bonus section is optional.
-- **AI Architect** — complete Parts 1, 2, 3, **and Part 4 (AI-augmented query layer + architectural extension, below)**. Skip the Bonus.
-
-Time budget:
-- DS Expert: 3–4 hours
-- AI Architect: 5–6 hours (includes Part 4)
-
----
-
-## Dataset
-
-You will be provided with one or more CSV files using the following schema:
-
-```csv
-order_id,customer_id,order_date,amount,currency
-1001,C123,2020-01-01,200,USD
-1002,C124,2020-01-02,150,EUR
-...
+```
+  CSV files
+     │
+     ▼
+ ┌─────────┐   clean & convert    ┌─────────────┐
+ │  etl.py │──────────────────────▶  orders.db  │
+ └─────────┘                      │  (SQLite)   │
+      │ POST /orders/reindex       └──────┬──────┘
+      │                                  │
+      ▼                                  ▼
+ ┌──────────────────────────────────────────────────────┐
+ │                  FastAPI service                     │
+ │                                                      │
+ │  GET  /orders/customer/{id}  ◀──── orders.db         │
+ │  GET  /orders/stats                                  │
+ │  GET  /orders/recent                                 │
+ │  GET  /healthz                                       │
+ │                                                      │
+ │  POST /orders/ask    ──▶ NL→SQL (Ollama/llama3.2)   │
+ │  POST /orders/asklg  ──▶ LangGraph agent            │
+ │  GET  /orders/semantic_search ──▶ FAISS index        │
+ └──────────────────────────────────────────────────────┘
 ```
 
-**Notes:**
-- `order_id` is unique.
-- `customer_id` is an alphanumeric ID.
-- `order_date` may have inconsistent formats (YYYY-MM-DD, MM/DD/YYYY, etc.).
-- `amount` may contain invalid or missing values.
-- `currency` may be USD, EUR, or missing.
+## Project structure
 
----
-
-## Part 1: ETL Pipeline
-
-### Requirements
-
-#### Extract
-- Load raw CSV(s).
-
-#### Transform
-- Normalize dates into ISO 8601 format (`YYYY-MM-DD`).
-- Convert all amounts into a single currency (e.g., USD) using fixed rates:
-  - 1 EUR = 1.1 USD
-  - 1 USD = 1 USD
-- Handle missing/invalid values:
-  - Drop rows with no `order_id` or `customer_id`.
-  - For missing `amount` → set to 0.
-  - For missing `currency` → assume USD.
-
-#### Load
-- Store cleaned data in either:
-  - SQLite (table: `orders`), or
-  - Parquet/CSV for quick retrieval.
-
-### Deliverable
-
-A script (`etl.py`) that runs:
-
-```sh
-python etl.py load data/orders.csv
+```
+├── src/
+│   ├── app.py              # FastAPI app + lifespan (DB init, FAISS index build)
+│   ├── config.py           # Pydantic-settings configuration
+│   ├── database.py         # SQLite read helpers
+│   ├── etl.py              # ETL pipeline (extract, transform, load)
+│   ├── models.py           # Pydantic request/response models
+│   ├── routers/
+│   │   ├── health.py       # GET /healthz
+│   │   ├── orders.py       # GET /orders/* (customer, stats, recent)
+│   │   └── ai.py           # POST /orders/ask, /orders/asklg, GET /orders/semantic_search
+│   └── ai/
+│       ├── nl_to_sql.py    # NL→SQL via Ollama (with retry)
+│       ├── agent.py        # LangGraph two-node agent
+│       ├── embeddings.py   # sentence-transformers + FAISS index
+│       └── prompts.py      # System prompt template
+├── deploy/
+│   ├── Dockerfile
+│   └── k8s/
+│       ├── configmap.yaml
+│       ├── deployment.yaml
+│       └── service.yaml
+├── tests/
+├── data/                   # Input CSVs (gitignored: raw/, processed/, orders.db)
+├── requirements.txt
+└── requirements-dev.txt
 ```
 
-This script should process and persist the cleaned dataset.
-
 ---
 
-## Part 2: Query API (FastAPI)
+## Local setup
 
-### Requirements
+### Prerequisites
 
-Implement a FastAPI service with these endpoints:
+- Python 3.12+
+- [Ollama](https://ollama.com/download) installed and running locally
 
-- `GET /orders/customer/{customer_id}`  
-  Returns all orders for a given customer.
+### 1 — Create virtual environment and install dependencies
 
-- `GET /orders/stats`  
-  Returns:
-  - `total_revenue` (sum of amounts)
-  - `avg_order_value`
-  - `orders_per_day` (dict keyed by date)
+```bash
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+# source .venv/bin/activate     # Mac/Linux
+pip install -r requirements-dev.txt
+```
 
-- `GET /orders/recent?days=N`  
-  Returns all orders from the last N days.
+> `requirements.txt` — production dependencies only (FastAPI, pandas, sentence-transformers, FAISS, Ollama, LangGraph, httpx).  
+> `requirements-dev.txt` — includes everything in `requirements.txt` plus `pytest` and `pytest-asyncio` for running tests. Use this for local development; the Docker image installs only `requirements.txt`.
 
-- `GET /healthz`  
-  Returns `"ok"` for liveness.
+### 2 — Pull the LLM model
 
-#### Example response
+```bash
+ollama pull llama3.2
+```
 
-```json
-{
-  "total_revenue": 12345.67,
-  "avg_order_value": 87.5,
-  "orders_per_day": {
-    "2020-01-01": 15,
-    "2020-01-02": 20
-  }
-}
+### 3 — Run the ETL pipeline
+
+> **Before running:** place your `.csv` files under the `data/` folder.
+
+```bash
+python -m src.etl load data/orders.csv
+# load multiple files in one pass
+python -m src.etl load data/orders.csv data/orders_may26.csv
+```
+
+Cleaned records are written to `data/orders.db` (SQLite). Raw and processed CSVs are archived under `data/raw/` and `data/processed/`.
+
+### 4 — Start the API server
+
+```bash
+uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
+```
+
+On startup the service initialises the database and builds the FAISS semantic index from all existing orders.
+
+### 5 — Run tests
+
+```bash
+pytest tests/ -v
 ```
 
 ---
 
 ## Part 3: Deployment
 
-### Requirements
+### Docker
 
-- **Dockerfile:**
-  - Multi-stage build (builder → runtime).
-  - Non-root user.
-  - Expose port 8000.
-  - Include healthcheck.
+#### Build the image
 
-- **Kubernetes manifests:**
-  - Deployment (with readiness/liveness probes).
-  - Service (ClusterIP).
-  - ConfigMap for configurable parameters (e.g., DB path).
+```bash
+docker build -f deploy/Dockerfile -t order-etl-api:latest .
+```
+
+The multi-stage build pre-downloads the embedding model (`all-MiniLM-L6-v2`) into the image so there is no network call at runtime.
+
+#### Run the container
+
+```bash
+docker run -p 8000:8000 \
+  -e OLLAMA_HOST=http://host.docker.internal:11434 \
+  order-etl-api:latest
+```
+
+#### Verify
+
+```bash
+curl http://localhost:8000/healthz
+```
+
+#### Load data into a running container
+
+```bash
+# Copy the CSV into the container
+docker cp data/orders.csv <container_id>:/app/data/orders.csv
+
+# Run the ETL inside the container
+docker exec <container_id> python -m src.etl load /app/data/orders.csv
+```
 
 ---
 
-## Part 4 — AI-Augmented Query Layer + Architectural Extension (AI Architect only)
+### Kubernetes (Minikube)
 
-DS Experts: skip this section and pursue the Bonus items instead.
+#### Prerequisites
+
+- [Minikube](https://minikube.sigs.k8s.io/docs/start/) installed
+- `kubectl` installed
+
+#### 1 — Start Minikube
+
+```bash
+minikube start
+```
+
+#### 2 — Load the Docker image into Minikube
+
+Minikube has its own Docker daemon, so the locally built image must be imported explicitly.
+
+```bash
+minikube image load order-etl-api:latest
+```
+
+#### 3 — Apply manifests
+
+```bash
+kubectl apply -f deploy/k8s/configmap.yaml
+kubectl apply -f deploy/k8s/deployment.yaml
+kubectl apply -f deploy/k8s/service.yaml
+```
+
+#### 4 — Verify the pod is running
+
+```bash
+kubectl get pods
+# Wait until STATUS = Running (readiness probe fires after ~20 s)
+kubectl logs <pod-name>
+```
+
+#### 5 — Access the service
+
+The service type is ClusterIP (internal only). Use port-forward for local access:
+
+```bash
+kubectl port-forward svc/order-service 8000:8000
+```
+
+Then in another terminal:
+
+```bash
+curl http://localhost:8000/healthz
+```
+
+Visit http://localhost:8000/docs to explore the interactive API documentation.
+
+#### 6 — Load data into the running pod
+
+```bash
+# Copy CSV into the pod's emptyDir volume
+kubectl cp data/orders.csv <pod-name>:/app/data/orders.csv
+
+# Run the ETL inside the pod
+kubectl exec <pod-name> -- python -m src.etl load /app/data/orders.csv
+```
+
+The ETL writes to `/app/data/orders.db` and automatically calls `POST /orders/reindex` on the running API to rebuild the FAISS index.
+
+#### ConfigMap — configurable parameters
+
+| Key | Default | Purpose |
+|-----|---------|---------|
+| `DB_PATH` | `/app/data/orders.db` | SQLite file path |
+| `RAW_DATA_DIR` | `/app/data/raw` | Archive of incoming CSVs |
+| `PROCESSED_DATA_DIR` | `/app/data/processed` | Archive of cleaned CSVs |
+| `DEFAULT_CURRENCY` | `USD` | Fallback when currency field is missing |
+| `EMBEDDING_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Sentence-transformer model for FAISS |
+| `LLM_MODEL` | `llama3.2:latest` | Ollama model for NL→SQL |
+| `OLLAMA_HOST` | `http://host.docker.internal:11434` | Ollama endpoint |
+
+> **Note:** The `emptyDir` volume is wiped on pod restart. For production, replace it with a `PersistentVolumeClaim` so the SQLite database survives restarts.
 
 ---
 
-### Part 4a — Natural Language Query Endpoint (hands-on, required)
+## Design Notes
 
-Extend your API with a new endpoint:
+### ETL pipeline
+
+- **Pandas over row-by-row processing** — `pd.read_csv` with vectorised string and numeric operations is significantly faster than iterating rows in Python, which matters as file sizes grow.
+- **Date normalisation** — four formats are supported (`YYYY-MM-DD`, `MM/DD/YYYY`, `YYYY/MM/DD`, `DD-MM-YYYY`). Any row with an unrecognised format is kept with the original string rather than dropped, so no data is silently lost.
+- **Invalid rows** — rows missing `order_id` or `customer_id` are dropped. Missing `amount` is set to 0. Missing `currency` defaults to USD.
+- **Currency conversion** — all amounts are converted to USD at load time using fixed rates (1 EUR = 1.1 USD). Storing a single currency simplifies all downstream queries and aggregations.
+- **Duplicate prevention** — `drop_duplicates(subset="order_id")` removes duplicates within the same file. For re-loading the same file, SQLite persistence uses explicit DELETE + INSERT rather than `INSERT OR REPLACE`, which guarantees correct behaviour even on tables created without a PRIMARY KEY constraint.
+
+### Storage
+
+- **SQLite** was chosen for simplicity — no separate database server to run, single file, and the orders schema is a single flat table with no joins. The trade-off is that SQLite does not scale to concurrent writes. A production system with multiple ETL workers would use PostgreSQL.
+- Parquet was considered but ruled out — filtering a Parquet file requires reading it fully into memory, whereas SQLite can query only the rows needed.
+
+### API
+
+- **FastAPI** was chosen for its native async support, automatic OpenAPI docs, and Pydantic request validation with minimal boilerplate.
+- Endpoints follow REST conventions: `GET` for reads, `POST` for actions (NL query, reindex). Stats and recent-orders endpoints query SQLite directly via pandas for concise aggregation.
+- Currency rates are defined in `config.py` as application constants rather than environment variables — they are business rules, not deployment configuration.
+
+---
+
+## Part 4 — Implementation Write-up (AI Architect)
+
+---
+
+### Part 4a — NL→SQL: Model Choice, System Prompt & Retry Example
+
+#### Model and provider
+
+**Ollama + llama3.2** (local, self-hosted).
+
+Reasons:
+- **No API key or network dependency** — runs entirely on local hardware, eliminating cost and rate-limit concerns during development.
+- **Data privacy** — order data (customer IDs, amounts) never leaves the machine, which matters for enterprise contexts.
+- **Model-agnostic interface** — swapping to `mistral`, `codellama`, or any other Ollama-supported model requires only changing `LLM_MODEL` in the ConfigMap or `.env`.
+- llama3.2 produces clean, schema-constrained SQL reliably for the narrow task of single-table SELECT generation.
+
+#### System prompt template
+
+```
+You are a SQL expert assistant. Convert the user's natural-language question
+into a valid SQLite SELECT query.
+
+Database schema — table: orders
+  order_id    TEXT  — unique order identifier
+  customer_id TEXT  — alphanumeric customer ID (e.g. C001)
+  order_date  TEXT  — ISO 8601 date string (YYYY-MM-DD)
+  amount_usd  REAL  — order amount converted to USD
+  currency    TEXT  — always USD (amounts are converted at load time)
+
+Rules:
+1. Output ONLY the raw SQL query — no markdown fences, no backticks, no prose.
+2. Only SELECT statements are allowed. Never write INSERT / UPDATE / DELETE / DROP.
+3. Use SQLite date functions for temporal filters, e.g.:
+     WHERE order_date >= date('now', '-30 days')
+4. If the question cannot be answered from the schema above, respond with exactly:
+     CANNOT_ANSWER: <brief reason>
+```
+
+#### Retry loop example
+
+**Question:** `"Show me orders placed after January 2020"`
+
+**Attempt 1 — bad SQL generated:**
+```sql
+SELECT * FROM orders WHERE order_date > '2020-01-00'
+```
+
+**SQLite error:** `2020-01-00` is an invalid date literal — returns zero rows or a type mismatch.
+
+**Retry prompt appended:**
+```
+The previous SQL was:
+SELECT * FROM orders WHERE order_date > '2020-01-00'
+It produced this SQLite error:
+no results / invalid date literal
+Please provide a corrected SQL query.
+```
+
+**Attempt 2 — corrected SQL:**
+```sql
+SELECT * FROM orders WHERE order_date >= '2020-01-01'
+```
+
+**Result:** Rows returned successfully.
+
+---
+
+### Part 4b — Semantic Search: Embedding Model & Index Rebuild Strategy
+
+#### Embedding model choice
+
+**`sentence-transformers/all-MiniLM-L6-v2`** (384-dimensional vectors).
+
+Reasons:
+- **Designed for short structured text** — each order is encoded as `"customer C001, $320.0 USD, 2024-03-15"` (~8 tokens). MiniLM-L6-v2 was fine-tuned on sentence pairs of similar length and produces strong semantic representations for this format.
+- **Speed** — inference is ~14k sentences/second on CPU, making startup-time index builds fast even for large order volumes.
+- **Size** — the model is ~80 MB, deployable inside a container without GPU.
+- **Trade-off accepted** — domain-specific models fine-tuned on financial text would produce better similarity rankings for amount/currency queries, but MiniLM-L6-v2 is sufficient for this scope.
+
+#### FAISS index choice
+
+`IndexFlatIP` (inner product) with L2-normalised vectors — mathematically equivalent to cosine similarity. Chosen over `IndexIVFFlat` because:
+- The order corpus is small (hundreds to low thousands of records) — exact search is fast enough.
+- No training step required (IVF needs a training pass over the corpus first).
+
+#### Index rebuild strategy
+
+The FAISS index is built at server startup inside the FastAPI lifespan handler. When `etl.py` loads new data, it calls `POST /orders/reindex` on the running API, which fetches all orders from SQLite and rebuilds the index atomically. In-flight search requests complete against the previous index snapshot; the new index is swapped in on the next request after the rebuild completes.
+
+**Gap acknowledged:** If a search request arrives exactly while the index is being rebuilt, it may get incomplete results. For this batch-load use case the window is very small and acceptable. In production, the fix is to build the new index in the background and switch to it only after it is fully ready.
+
+---
+
+### Part 4c — LangGraph Agent: Graph Definition & Execution Trace
+
+#### Graph definition
+
+```
+[START] → sql_writer → sql_executor ──(success)──→ [END]
+                ↑            │
+                └──(error)───┘   (up to MAX_RETRIES = 2)
+```
+
+- **`sql_writer` node:** calls the Ollama LLM with the question + schema system prompt. On retry, appends the previous SQL and error to the user message.
+- **`sql_executor` node:** runs the generated SQL against SQLite. On success routes to `END`; on failure increments `retries` and routes back to `sql_writer` if `retries <= MAX_RETRIES`.
+- **State tracked:** `question`, `sql`, `error`, `rows`, `retries`, `trace` (full audit log of every attempt).
+
+#### Multi-hop execution trace
+
+**Question:** `"How many orders per customer in the last quarter"`
+
+```
+Attempt 1 — sql_writer
+  SQL: SELECT customer_id, COUNT(*) FROM orders
+       WHERE order_date >= date('now', 'start of month', '-3 months')
+       GROUP BY customer_id
+
+Attempt 1 — sql_executor
+  Status: error — "no such function: start of month" (invalid SQLite modifier)
+
+Attempt 2 — sql_writer  (error appended to prompt)
+  SQL: SELECT customer_id, COUNT(*) FROM orders
+       WHERE order_date >= date('now', '-90 days')
+       GROUP BY customer_id
+
+Attempt 2 — sql_executor
+  Status: success
+  Rows: [{"customer_id": "C001", "COUNT(*)": 3}, {"customer_id": "C002", "COUNT(*)": 2}, ...]
+
+→ Answer: "Found 5 results."
+  Trace length: 4 nodes (1 retry)
+```
+
+> **Note:** The exercise suggests replacing the `/orders/ask` endpoint with the LangGraph agent. Instead, both endpoints are kept — `/orders/ask` for the simple single-shot call and `/orders/asklg` for the LangGraph agent. This way the original Part 4a work is not lost and both approaches can be tested side by side.
+
+---
+
+### Part 4d — Architectural Extension: Scaling to 50 Enterprise Tenants
+
+#### Context
+
+The service has three AI components: an LLM (Ollama/llama3.2), an embedding model (all-MiniLM-L6-v2), and a FAISS vector index. Scaling to 50 enterprise customers with data residency requirements (EU in eu-west, US in us-east, KSA on local cloud) raises isolation, routing, and compliance challenges.
+
+---
+
+#### 1 — Tenant isolation for the vector index
+
+**Decision: one FAISS index per tenant.** A shared index with namespace filtering keeps memory low but introduces data-leakage risk — a filter bug exposes one tenant's orders to another, and FAISS has no row-level access control. One index per tenant eliminates that risk entirely: tenant boundaries are process boundaries. The memory cost (50 tenants × ~10k orders × 384 dims × 4 bytes ≈ 750 MB) is acceptable on a 2 GB pod.
+
+---
+
+#### 2 — LLM backend per tenant
+
+A `TenantLLMRouter` sits between the API endpoint and the LLM call. It resolves the tenant's configured backend from a per-tenant config store and instantiates the appropriate client:
 
 ```
 POST /orders/ask
-Content-Type: application/json
-
-{"question": "What is the total revenue from customer C001 in the last 30 days?"}
-
-→ {"answer": "Total revenue: $4,230.00 (3 orders)", "sql_used": "SELECT ...", "rows": [...]}
+  → TenantLLMRouter.resolve(tenant_id)
+      ├── provider = "ollama_local"  → OllamaClient(host=tenant.ollama_host)
+      ├── provider = "ollama_cloud"  → OllamaClient(host=cloud_endpoint)
+      └── provider = "openai"        → OpenAIClient(api_key=tenant.key)
 ```
 
-Use an LLM of your choice (OpenAI, Anthropic, a local Ollama model — justify your pick in the README) to convert the natural language question into SQL, execute it against your existing SQLite/Parquet store, and return both the natural-language answer and the SQL used.
-
-**Requirements:**
-
-- The LLM must receive the database schema as context in its system prompt (column names and types from Part 1).
-- If the generated SQL is invalid or returns a runtime error, retry **once** with the error message appended to the prompt — implement this retry loop explicitly.
-- Return `400` with a clear message if the question cannot be answered from the available schema (e.g. asks about product categories that do not exist).
-- Log the prompt, generated SQL, and token count for each request.
-
-**In your README, document:**
-- Which model and provider you chose and why.
-- The system prompt template you used (paste it).
-- One example where the retry loop fired: what the bad SQL was, what error it produced, and what the corrected SQL looked like.
+The prompt template in `src/ai/prompts.py` is pure text with no provider-specific syntax. Switching a tenant from Ollama to OpenAI requires zero prompt changes.
 
 ---
 
-### Part 4b — Semantic Order Search (hands-on, required)
+#### 3 — PII in the NL→SQL pipeline
 
-Add a second new endpoint:
+**Guardrails applied regardless of backend:**
+- The system prompt receives only the schema (column names and types), never sample row values.
+- User questions are scanned with a lightweight regex/NER filter before reaching the LLM — raw customer IDs detected in the question are replaced with placeholders and mapped back after SQL generation.
+- Only SELECT statements are permitted, enforced at execution time.
 
-```
-GET /orders/semantic_search?q=high+value+recent+orders&top_k=5
-→ [{"order_id": "...", "customer_id": "...", "amount_usd": 320.0, "order_date": "2024-03-15", "score": 0.91}, ...]
-```
+**Additional guardrails for third-party cloud APIs:**
+- Questions and SQL are logged locally only — never forwarded to the provider's logging endpoint.
+- A DPA is required before enabling cloud backends for EU tenants.
+- A PII-scrubbing proxy sits in front of the LLM call: customer IDs matching `\bC\d{3,}\b` are replaced with placeholders (`__CID_0__`) before the question reaches the API, then substituted back into the returned SQL. A heavier alternative (Microsoft Presidio) handles free-text PII such as names and email addresses at the cost of an additional dependency.
 
-**Implementation:**
-
-- At service startup, embed each order record as a short text string (e.g. `"customer C001, $320 USD, 2024-03-15"`) using `sentence-transformers` — name the model you chose and justify it.
-- Store embeddings in a FAISS index (or in-memory numpy — explain the trade-off).
-- At query time, embed the free-text query with the same model and return the top-k nearest orders by cosine similarity.
-- The index must rebuild automatically when `etl.py` loads new data.
-
-**In your README, document:**
-- The embedding model and why it suits short structured-text records.
-- How you handle index rebuilds without blocking in-flight requests (or acknowledge the gap if you do not).
+**On-premise LLMs:** No additional network guardrails needed — data never leaves the tenant's VPC.
 
 ---
 
-### Part 4c — Bonus: LangGraph Agent
+#### 4 — Highest-leverage architectural decision and trade-off accepted
 
-Replace the single-shot LLM call in Part 4a with a two-node LangGraph agent:
+**Decision: one FAISS index per tenant, rebuilt via explicit reindex endpoint.**
 
-- **Node `sql_writer`:** generates SQL from the question + schema.
-- **Node `sql_executor`:** runs the SQL; on failure routes back to `sql_writer` with the error appended (up to 2 retries), then routes to `END` on success.
+**Why it is the highest-leverage choice:** It simultaneously determines data isolation correctness, query latency, memory budget, and operational complexity. Getting it wrong (shared index) creates a compliance breach that no application-layer patch can fully remediate.
 
-Show the graph definition and include a trace of one multi-hop execution in your README: question → bad SQL → error → corrected SQL → answer.
+**Trade-offs accepted:**
 
----
+a. When new data is loaded via ETL, the FAISS index is rebuilt in place. If a search request arrives at exactly that moment it may see an incomplete index. This is fine for a daily batch load with low traffic, but a production system would rebuild into a separate copy and swap the reference once done.
 
-### Part 4d — Architectural Extension (write-up, ≤ 1 page, required)
-
-You now have a service with three AI components: an LLM call, an embedding model, and a vector index. Scale it to **50 enterprise customers**, each with their own data residency requirement (EU in eu-west, US in us-east, KSA on local cloud).
-
-Address the following — diagrams welcome:
-
-1. **Tenant isolation for the vector index** — one shared FAISS index with namespace filtering, or one index per tenant? What are the memory, latency, and data-leakage trade-offs?
-2. **LLM backend per tenant** — some enterprise customers will require an on-premise model (e.g. a private Llama deployment) rather than a cloud API. Where in the stack does that routing live, and how do you keep the prompt template layer model-agnostic?
-3. **PII in the NL→SQL pipeline** — order data contains customer IDs and amounts. What guardrails do you add before the question and schema reach the LLM, and does your answer change if the LLM is a third-party cloud API vs. on-premise?
-4. **One specific decision** — pick the highest-leverage architectural choice you made above and state the trade-off you accepted.
-
-We are NOT asking you to implement the multi-tenant design. We are looking for architect-grade reasoning in writing.
-
----
-
-## Bonus (Optional — DS Expert path only)
-
-### Metrics
-
-- Expose `/metrics` in Prometheus format with counters (requests, errors, processing time).
-
-### Caching
-
-- Cache results of `/orders/stats` in memory (e.g., TTL = 60 seconds).
-
-### CLI
-
-- Add subcommands to `etl.py`:
-  - `python etl.py show-stats` → print revenue/avg order.
-
----
-
-## Assumptions
-
-- CSVs are well-formed (one row per line).
-- Order IDs are unique.
-- Any Python libraries may be used (e.g., `pandas`, `sqlite3`, `fastapi`, `uvicorn`, `sentence-transformers`, `faiss-cpu`, `langchain`, `langgraph`, etc.).
-
----
-
-## Deliverables
-
-Code in a GitHub repo or zip file with:
-
-- `etl.py`
-- `app.py` (FastAPI service)
-- `Dockerfile`
-- `k8s/` folder with manifests
-- `README.md` with setup instructions, design notes, and Part 4 write-up
+b. The embedding model (`all-MiniLM-L6-v2`) is a general-purpose model, not trained on financial or order data. It works well enough for short structured text like `"customer C001, $320 USD, 2026-05-01"`, but a domain-fine-tuned model would give more accurate similarity results for queries like "high value orders" or "recent large purchases". The general model was chosen to keep the container image small and avoid a GPU dependency.

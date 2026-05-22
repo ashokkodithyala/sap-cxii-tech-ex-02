@@ -10,10 +10,29 @@ venv/
 *.db
 
 # Ignore generated data but keep directory stubs and sample file
+data/*.csv
 data/raw/*
 data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
-!data/sample_orders.csv
+
+.pytest_cache/
+.mypy_cache/
+
+# Coverage
+.coverage
+coverage.xml
+htmlcov/
+
+# Build / packaging
+*.egg-info/
+dist/
+build/
+
+# Logs
+*.log
+
+# FAISS index files
+*.faiss
 
 .DS_Store

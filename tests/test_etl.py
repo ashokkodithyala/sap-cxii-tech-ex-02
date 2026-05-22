@@ -67,7 +67,7 @@ def test_clean_row_normalizes_date_and_currency() -> None:
     assert cleaned is not None
     assert cleaned["order_date"] == "2020-01-02"
     assert cleaned["amount_usd"] == 110.0
-    assert cleaned["currency"] == "EUR"
+    assert cleaned["currency"] == "USD"
 
 
 def test_clean_row_missing_amount_defaults_zero() -> None:

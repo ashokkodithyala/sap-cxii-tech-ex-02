@@ -1,17 +1,7 @@
 import sqlite3
-from dataclasses import dataclass
 from pathlib import Path
 
 from src.config import settings
-
-
-@dataclass
-class OrderRecord:
-    order_id: str
-    customer_id: str
-    order_date: str
-    amount_usd: float
-    currency: str
 
 
 def _row_to_dict(row: tuple) -> dict:
@@ -43,16 +33,6 @@ class OrdersDatabase:
                 """
             )
             conn.commit()
-
-    def get_schema(self) -> dict[str, str]:
-        """Return column name → SQLite type description for use in LLM prompts."""
-        return {
-            "order_id": "TEXT (unique order identifier)",
-            "customer_id": "TEXT (alphanumeric customer ID, e.g. C001)",
-            "order_date": "TEXT (ISO 8601: YYYY-MM-DD)",
-            "amount_usd": "REAL (order amount converted to USD)",
-            "currency": "TEXT (original currency: USD or EUR)",
-        }
 
     def fetch_all_orders(self) -> list[dict]:
         with sqlite3.connect(self.db_path) as conn:
@@ -88,7 +68,6 @@ class OrdersDatabase:
         }
 
     def fetch_recent_orders(self, days: int) -> list[dict]:
-        """Return all orders whose order_date falls within the last `days` calendar days."""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.cursor()
             cursor.execute(

@@ -1,6 +1,5 @@
 from pathlib import Path
 
-from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,13 +16,10 @@ class Settings(BaseSettings):
 
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
-    # LLM backend — set LLM_PROVIDER=openai to switch.
-    llm_provider: str = "anthropic"
-    llm_model: str = "claude-haiku-4-5-20251001"
-
-    # API keys — read from environment or .env file.
-    anthropic_api_key: str = ""
-    openai_api_key: str = ""
+    # Ollama local LLM — set LLM_MODEL to switch models (e.g. mistral, codellama).
+    # Set OLLAMA_HOST env var to override the default http://localhost:11434.
+    llm_provider: str = "ollama"
+    llm_model: str = "llama3"
 
     api_host: str = "0.0.0.0"
     api_port: int = 8000
