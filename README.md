@@ -81,13 +81,39 @@ pip install -r requirements-dev.txt
 > `requirements.txt` — production dependencies only (FastAPI, pandas, sentence-transformers, FAISS, Ollama, LangGraph, httpx).  
 > `requirements-dev.txt` — includes everything in `requirements.txt` plus `pytest` and `pytest-asyncio` for running tests. Use this for local development; the Docker image installs only `requirements.txt`.
 
-### 2 — Pull the LLM model
+### 2 — Configure environment
+
+Copy the sample below into a `.env` file in the project root. The defaults work out of the box for local development — only change what you need.
+
+```env
+# Data paths
+RAW_DATA_DIR=data/raw
+PROCESSED_DATA_DIR=data/processed
+DB_PATH=data/orders.db
+
+# ETL
+DEFAULT_CURRENCY=USD
+
+# Embedding model (used for FAISS semantic search)
+EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+
+# Ollama LLM — change LLM_MODEL to switch models (e.g. mistral, codellama)
+LLM_PROVIDER=ollama
+LLM_MODEL=llama3.2:latest
+OLLAMA_HOST=http://localhost:11434
+
+# API server
+API_HOST=0.0.0.0
+API_PORT=8000
+```
+
+### 3 — Pull the LLM model
 
 ```bash
 ollama pull llama3.2
 ```
 
-### 3 — Run the ETL pipeline
+### 4 — Run the ETL pipeline
 
 > **Before running:** place your `.csv` files under the `data/` folder.
 
@@ -99,7 +125,7 @@ python -m src.etl load data/orders.csv data/orders_may26.csv
 
 Cleaned records are written to `data/orders.db` (SQLite). Raw and processed CSVs are archived under `data/raw/` and `data/processed/`.
 
-### 4 — Start the API server
+### 5 — Start the API server
 
 ```bash
 uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
@@ -107,7 +133,7 @@ uvicorn src.app:app --host 0.0.0.0 --port 8000 --reload
 
 On startup the service initialises the database and builds the FAISS semantic index from all existing orders.
 
-### 5 — Run tests
+### 6 — Run tests
 
 ```bash
 pytest tests/ -v
